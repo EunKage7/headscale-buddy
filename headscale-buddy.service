@@ -1,0 +1,16 @@
+[Unit]
+Description=headscale-buddy Telegram bot
+After=network-online.target headscale.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/headscale-buddy
+EnvironmentFile=/opt/headscale-buddy/.env
+ExecStart=/opt/headscale-buddy/venv/bin/python /opt/headscale-buddy/bot.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

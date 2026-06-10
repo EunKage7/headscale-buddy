@@ -1,0 +1,12 @@
+services:
+  headscale-buddy:
+    build: .
+    container_name: headscale-buddy
+    restart: unless-stopped
+    env_file: .env
+    # host networking so HS_URL=http://127.0.0.1:8080 reaches headscale
+    # running on the same machine; drop this if headscale is reachable
+    # by hostname (e.g. another compose service).
+    network_mode: host
+    volumes:
+      - ./data:/data
