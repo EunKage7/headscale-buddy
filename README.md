@@ -25,7 +25,7 @@ on the same 1 GB free-tier VPS as Headscale itself.
 | 🔔 **Alerts** | DM when a new device joins your network |
 | ♻️ **Watchdog** | if `/health` fails repeatedly, restarts Headscale and tells you |
 | 🏓 **Pings** | latency to each device, shows direct vs DERP relay |
-| 📁 **File bridge** *(optional)* | send the bot a file → it lands in your Nextcloud (WebDAV); say `get report` → it comes back |
+| 📁 **File bridge** *(optional)* | send the bot a file → it lands in your Nextcloud (WebDAV); say `get report` → it searches the **whole cloud** and sends the file back; browse folders with inline buttons |
 
 The bot answers **only** the Telegram ids you allowlist. Everyone else gets
 a polite refusal. English and Russian interface (`BOT_LANGUAGE`).

@@ -161,12 +161,13 @@ TEXTS: dict[str, dict[str, str]] = {
                       "Say “get {hint}” and I will send it back.",
         "file_save_fail": "🔴 Could not save: {err}",
         "file_get_words": "get |file |fetch ",
-        "files_empty": "📁 Folder <b>{folder}</b> is empty.\n\n"
-                       "Send me any file — I will store it there. "
-                       "Then say “get <i>name</i>” to retrieve it.",
-        "files_title": "📁 <b>{folder}</b> — {n} file(s), {size}\n"
-                       "Tap one and I will send it. Or send me a new file.",
-        "file_not_found": "🤷 Nothing matching “{q}” in {folder}.",
+        "files_root": "Cloud",
+        "btn_up": "⬆️ Up",
+        "files_title": "📁 <b>/{path}</b> — {nf} folder(s), {n} file(s) ({size})\n"
+                       "Tap one and I will send it. "
+                       "“get <i>name</i>” searches the whole cloud.{extra}",
+        "files_truncated": "\n(first 15 shown — find the rest via “get <i>name</i>”)",
+        "file_not_found": "🤷 Nothing matching “{q}” anywhere in the cloud.",
         "file_pick": "Found {n} — which one?",
         "file_stale": "List is stale, open 📁 Files again",
         "file_fetching": "⏳ Fetching from the cloud…",
@@ -254,12 +255,12 @@ TEXTS: dict[str, dict[str, str]] = {
                       "Скажи «дай {hint}» — пришлю обратно.",
         "file_save_fail": "🔴 Не получилось сохранить: {err}",
         "file_get_words": "дай |найди |файл |get ",
-        "files_empty": "📁 Папка <b>{folder}</b> пока пустая.\n\n"
-                       "Кинь мне любой файл — положу туда. "
-                       "Потом скажи «дай <i>имя</i>» — верну.",
-        "files_title": "📁 <b>{folder}</b> — {n} файл(ов), {size}\n"
-                       "Жми — пришлю. Или кинь мне новый файл.",
-        "file_not_found": "🤷 Не нашёл «{q}» в папке {folder}.",
+        "files_root": "Облако",
+        "btn_up": "⬆️ Наверх",
+        "files_title": "📁 <b>/{path}</b> — {nf} папок, {n} файлов ({size})\n"
+                       "Жми — пришлю. «дай <i>имя</i>» ищет по всему облаку.{extra}",
+        "files_truncated": "\n(показаны первые 15 — остальное ищи через «дай <i>имя</i>»)",
+        "file_not_found": "🤷 Не нашёл «{q}» нигде в облаке.",
         "file_pick": "Нашёл {n} шт. — какой?",
         "file_stale": "Список устарел, открой 📁 Файлы заново",
         "file_fetching": "⏳ Тащу из облака…",
@@ -332,12 +333,24 @@ async def hs_delete_node(node_id: str) -> None:
 
 # -------------------------------------------------------------- webdav ------
 
-FILE_CACHE: dict[str, str] = {}
+FILE_CACHE: dict[str, str] = {}   # short id -> relative path (for callbacks)
 
-def cache_fname(name: str) -> str:
-    fid = hashlib.md5(name.encode()).hexdigest()[:12]
-    FILE_CACHE[fid] = name
+def cache_path(path: str) -> str:
+    fid = hashlib.md5(path.encode()).hexdigest()[:12]
+    FILE_CACHE[fid] = path
     return fid
+
+def _dav_prefix() -> str:
+    """Path part of WEBDAV_URL, e.g. /remote.php/dav/files/admin"""
+    from urllib.parse import urlparse
+    return urlparse(WEBDAV_URL).path.rstrip("/")
+
+def href_to_rel(href: str) -> str:
+    path = unquote(href)
+    prefix = _dav_prefix()
+    if prefix and path.startswith(prefix):
+        path = path[len(prefix):]
+    return path.strip("/")
 
 def fmt_size(n: int) -> str:
     if n >= 1 << 20:
@@ -359,23 +372,28 @@ async def dav_upload(name: str, data: bytes) -> None:
     if status not in (200, 201, 204):
         raise RuntimeError(f"WebDAV PUT -> {status}")
 
-async def dav_list() -> list[dict]:
+async def dav_list_dir(path: str = "") -> tuple[list[dict], list[dict]]:
+    """Folder contents at depth 1: (folders, files). path='' is the root."""
     status, body = await dav_request(
-        "PROPFIND", f"/{quote(WEBDAV_FOLDER)}",
+        "PROPFIND", f"/{quote(path)}" if path else "/",
         headers={"Depth": "1", "Content-Type": "application/xml"},
         data='<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop>'
              '<d:getcontentlength/><d:getlastmodified/><d:resourcetype/>'
              '</d:prop></d:propfind>',
     )
     if status == 404:
-        return []
+        return [], []
     if status != 207:
         raise RuntimeError(f"WebDAV PROPFIND -> {status}")
     ns = {"d": "DAV:"}
-    out = []
+    folders, files = [], []
     for resp in ET.fromstring(body).findall("d:response", ns):
-        href = unquote(resp.findtext("d:href", "", ns))
+        rel = href_to_rel(resp.findtext("d:href", "", ns))
+        if rel == path.strip("/"):
+            continue  # the folder itself
+        name = rel.rsplit("/", 1)[-1]
         if resp.find(".//d:collection", ns) is not None:
+            folders.append({"path": rel, "name": name})
             continue
         size = int(resp.findtext(".//d:getcontentlength", "0", ns) or 0)
         mod = resp.findtext(".//d:getlastmodified", "", ns)
@@ -383,14 +401,55 @@ async def dav_list() -> list[dict]:
             ts = datetime.strptime(mod, "%a, %d %b %Y %H:%M:%S %Z")
         except ValueError:
             ts = datetime.min
-        out.append({"name": href.rsplit("/", 1)[-1], "size": size, "ts": ts})
-    out.sort(key=lambda f: f["ts"], reverse=True)
-    return out
+        files.append({"path": rel, "name": name, "size": size, "ts": ts})
+    folders.sort(key=lambda f: f["name"].lower())
+    files.sort(key=lambda f: f["ts"], reverse=True)
+    return folders, files
 
-async def dav_download(name: str) -> bytes:
-    status, body = await dav_request(
-        "GET", f"/{quote(WEBDAV_FOLDER)}/{quote(name)}"
-    )
+async def dav_search(query: str) -> list[dict]:
+    """Search by file name across the whole cloud.
+
+    Uses WebDAV SEARCH (Nextcloud/ownCloud). If the server does not
+    support it, falls back to listing the upload folder.
+    """
+    prefix = _dav_prefix()  # e.g. /remote.php/dav/files/admin
+    if "/dav/" in prefix:
+        dav_root = WEBDAV_URL[: WEBDAV_URL.rfind("/dav/") + len("/dav/")]
+        scope = prefix[prefix.rfind("/dav/") + len("/dav"):]
+        body_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<d:searchrequest xmlns:d="DAV:"><d:basicsearch>'
+            '<d:select><d:prop><d:getcontentlength/><d:resourcetype/>'
+            '</d:prop></d:select>'
+            f'<d:from><d:scope><d:href>{scope}</d:href>'
+            '<d:depth>infinity</d:depth></d:scope></d:from>'
+            '<d:where><d:like><d:prop><d:displayname/></d:prop>'
+            f'<d:literal>%{html.escape(query)}%</d:literal></d:like></d:where>'
+            '<d:orderby/></d:basicsearch></d:searchrequest>'
+        )
+        auth = aiohttp.BasicAuth(WEBDAV_USER, WEBDAV_PASS)
+        timeout = aiohttp.ClientTimeout(total=30)
+        async with aiohttp.ClientSession(auth=auth, timeout=timeout) as s:
+            async with s.request("SEARCH", dav_root, data=body_xml,
+                                 headers={"Content-Type": "text/xml"}) as resp:
+                status, body = resp.status, await resp.read()
+        if status == 207:
+            ns = {"d": "DAV:"}
+            out = []
+            for el in ET.fromstring(body).findall("d:response", ns):
+                if el.find(".//d:collection", ns) is not None:
+                    continue
+                rel = href_to_rel(el.findtext("d:href", "", ns))
+                size = int(el.findtext(".//d:getcontentlength", "0", ns) or 0)
+                out.append({"path": rel, "name": rel.rsplit("/", 1)[-1],
+                            "size": size})
+            return out
+    # fallback: plain WebDAV server — search the upload folder only
+    _, files = await dav_list_dir(WEBDAV_FOLDER)
+    return [f for f in files if query in f["name"].lower()]
+
+async def dav_download(path: str) -> bytes:
+    status, body = await dav_request("GET", f"/{quote(path)}")
     if status != 200:
         raise RuntimeError(f"WebDAV GET -> {status}")
     return body
@@ -677,6 +736,40 @@ async def cb_pings(cb: CallbackQuery) -> None:
 
 # ----------------------------------------------------------- file bridge ----
 
+async def show_folder(cb: CallbackQuery, path: str) -> None:
+    try:
+        folders, files = await dav_list_dir(path)
+    except Exception as e:
+        return await cb.message.edit_text(
+            t("dav_down", err=html.escape(str(e))), reply_markup=back_menu()
+        )
+    rows = []
+    for f in folders[:15]:
+        rows.append([InlineKeyboardButton(
+            text=f"📂 {f['name'][:40]}",
+            callback_data=f"nav_{cache_path(f['path'])}",
+        )])
+    for f in files[:15]:
+        rows.append([InlineKeyboardButton(
+            text=f"📄 {f['name'][:38]} ({fmt_size(f['size'])})",
+            callback_data=f"file_{cache_path(f['path'])}",
+        )])
+    nav = []
+    if path:
+        parent = path.rsplit("/", 1)[0] if "/" in path else ""
+        nav.append(InlineKeyboardButton(
+            text=t("btn_up"), callback_data=f"nav_{cache_path(parent)}"
+        ))
+    nav.append(InlineKeyboardButton(text=t("btn_menu"), callback_data="menu"))
+    rows.append(nav)
+    total = sum(f["size"] for f in files)
+    extra = t("files_truncated") if (len(folders) > 15 or len(files) > 15) else ""
+    await cb.message.edit_text(
+        t("files_title", path=html.escape(path) or t("files_root"),
+          nf=len(folders), n=len(files), size=fmt_size(total), extra=extra),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+
 @dp.callback_query(F.data == "files")
 async def cb_files(cb: CallbackQuery) -> None:
     if not is_admin(cb.from_user.id):
@@ -684,52 +777,45 @@ async def cb_files(cb: CallbackQuery) -> None:
     if not FILES_ENABLED:
         return await cb.answer(t("files_disabled"), show_alert=True)
     await cb.answer("…")
-    try:
-        files = await dav_list()
-    except Exception as e:
-        return await cb.message.edit_text(
-            t("dav_down", err=html.escape(str(e))), reply_markup=back_menu()
-        )
-    if not files:
-        return await cb.message.edit_text(
-            t("files_empty", folder=WEBDAV_FOLDER), reply_markup=back_menu()
-        )
-    rows = [
-        [InlineKeyboardButton(
-            text=f"{f['name'][:40]} ({fmt_size(f['size'])})",
-            callback_data=f"file_{cache_fname(f['name'])}",
-        )]
-        for f in files[:10]
-    ]
-    rows.append([InlineKeyboardButton(text=t("btn_menu"), callback_data="menu")])
-    total = sum(f["size"] for f in files)
-    await cb.message.edit_text(
-        t("files_title", folder=WEBDAV_FOLDER, n=len(files), size=fmt_size(total)),
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
-    )
+    await show_folder(cb, "")
+
+@dp.callback_query(F.data.startswith("nav_"))
+async def cb_nav(cb: CallbackQuery) -> None:
+    if not is_admin(cb.from_user.id):
+        return await cb.answer("⛔")
+    path = FILE_CACHE.get(cb.data.removeprefix("nav_"))
+    if path is None:
+        return await cb.answer(t("file_stale"), show_alert=True)
+    await cb.answer()
+    await show_folder(cb, path)
 
 @dp.callback_query(F.data.startswith("file_"))
 async def cb_file_get(cb: CallbackQuery) -> None:
     if not is_admin(cb.from_user.id):
         return await cb.answer("⛔")
-    name = FILE_CACHE.get(cb.data.removeprefix("file_"))
-    if not name:
+    path = FILE_CACHE.get(cb.data.removeprefix("file_"))
+    if not path:
         return await cb.answer(t("file_stale"), show_alert=True)
     await cb.answer("…")
-    files = await dav_list()
-    size = next((f["size"] for f in files if f["name"] == name), 0)
-    await deliver_file(cb.message, name, size)
+    folder = path.rsplit("/", 1)[0] if "/" in path else ""
+    _, files = await dav_list_dir(folder)
+    size = next((f["size"] for f in files if f["path"] == path), 0)
+    await deliver_file(cb.message, path, size)
 
-async def deliver_file(target: Message, name: str, size: int) -> None:
+async def deliver_file(target: Message, path: str, size: int) -> None:
+    name = path.rsplit("/", 1)[-1]
     if size > 49 * 1024 * 1024:
         return await target.reply(t(
             "file_too_big_out",
-            name=html.escape(name), size=fmt_size(size), url=WEBDAV_URL,
+            name=html.escape(path), size=fmt_size(size), url=WEBDAV_URL,
         ))
     note = await target.reply(t("file_fetching"))
     try:
-        data = await dav_download(name)
-        await target.reply_document(BufferedInputFile(data, filename=name))
+        data = await dav_download(path)
+        await target.reply_document(
+            BufferedInputFile(data, filename=name),
+            caption=f"📁 {html.escape(path)}" if "/" in path else None,
+        )
         await note.delete()
     except Exception as e:
         log.warning("deliver_file: %s", e)
@@ -787,20 +873,19 @@ async def any_message(message: Message) -> None:
 
 async def search_and_send(message: Message, query: str) -> None:
     try:
-        files = await dav_list()
+        hits = await dav_search(query)
     except Exception as e:
         return await message.reply(t("dav_down", err=html.escape(str(e))))
-    hits = [f for f in files if query in f["name"].lower()]
     if not hits:
-        return await message.reply(
-            t("file_not_found", q=html.escape(query), folder=WEBDAV_FOLDER)
-        )
+        return await message.reply(t("file_not_found", q=html.escape(query)))
     if len(hits) == 1:
-        return await deliver_file(message, hits[0]["name"], hits[0]["size"])
+        return await deliver_file(message, hits[0]["path"], hits[0]["size"])
     rows = [
         [InlineKeyboardButton(
-            text=f"{f['name'][:40]} ({fmt_size(f['size'])})",
-            callback_data=f"file_{cache_fname(f['name'])}",
+            text=f"📄 …{f['path'][-36:]} ({fmt_size(f['size'])})"
+            if len(f["path"]) > 36 else
+            f"📄 {f['path']} ({fmt_size(f['size'])})",
+            callback_data=f"file_{cache_path(f['path'])}",
         )]
         for f in hits[:10]
     ]
